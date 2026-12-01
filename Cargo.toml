@@ -1,0 +1,56 @@
+[package]
+name = "neolauncher"
+version = "0.2.0"
+edition = "2021"
+description = "Native Windows 11 Rust launcher with Direct2D Rofi Light Mica UI, Everything IPC, native shortcut icons, and Flow Launcher plugin compatibility"
+
+[dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Foundation_Numerics",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+nucleo-matcher = "0.3"
+sysinfo = "0.31"
+meval = "0.2"
+arboard = "3"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5"
+walkdir = "2"
+winreg = "0.52"
+urlencoding = "2"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.19"
+global-hotkey = "0.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
