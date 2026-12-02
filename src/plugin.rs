@@ -3,8 +3,32 @@ use crate::everything::EverythingClient;
 use crate::icons::IconCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::runtime::Handle;
+
+#[derive(Clone, Default)]
+pub struct QueryGeneration {
+    counter: Arc<AtomicU64>,
+}
+
+impl QueryGeneration {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next(&self) -> u64 {
+        self.counter.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn current(&self) -> u64 {
+        self.counter.load(Ordering::Acquire)
+    }
+
+    pub fn is_stale(&self, gen: u64) -> bool {
+        self.current() != gen
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
@@ -273,10 +297,14 @@ pub struct PluginContext {
     pub everything: EverythingClient,
     pub http: reqwest::Client,
     pub rt: Handle,
+    pub query_gen: QueryGeneration,
 }
 
 pub trait Plugin: Send + Sync {
     fn meta(&self) -> PluginMeta;
+    fn is_instant(&self) -> bool {
+        false
+    }
     fn query(&self, q: &Query, ctx: &PluginContext) -> Vec<SearchResult>;
 }
 

@@ -14,8 +14,52 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
+
+pub const DEBOUNCE_DELAY: Duration = Duration::from_millis(180);
+
+/// Coalesces rapid input updates and releases only the latest item after `delay` of quiet.
+pub struct DebounceCoalescer<T> {
+    delay: Duration,
+    pending: Option<(T, Instant)>,
+}
+
+impl<T> DebounceCoalescer<T> {
+    pub fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            pending: None,
+        }
+    }
+
+    pub fn push(&mut self, item: T, now: Instant) {
+        self.pending = Some((item, now));
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn time_until_ready(&self, now: Instant) -> Option<Duration> {
+        let (_, queued_at) = self.pending.as_ref()?;
+        let elapsed = now.saturating_duration_since(*queued_at);
+        Some(self.delay.saturating_sub(elapsed))
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<T> {
+        let ready = self
+            .pending
+            .as_ref()
+            .map(|(_, queued_at)| now.saturating_duration_since(*queued_at) >= self.delay)
+            .unwrap_or(false);
+        if ready {
+            self.pending.take().map(|(item, _)| item)
+        } else {
+            None
+        }
+    }
+}
 
 pub struct PluginRegistry {
     pub plugins: RwLock<Vec<Arc<dyn Plugin>>>,
@@ -46,6 +90,7 @@ impl PluginRegistry {
     }
 
     pub fn reload(&self, cfg: &Config) {
+        crate::fl_compat::shutdown_all_plugin_processes();
         let new_plugins = build_all_plugins();
         let new_kws = Self::collect_keywords(&new_plugins, cfg);
         *self.plugins.write().unwrap() = new_plugins;
@@ -65,7 +110,18 @@ impl PluginRegistry {
             .collect()
     }
 
-    pub fn query(&self, raw: &str, ctx: &PluginContext) -> Vec<SearchResult> {
+    fn query_matching_cancellable(
+        &self,
+        raw: &str,
+        ctx: &PluginContext,
+        instant_only: bool,
+        gen: Option<u64>,
+    ) -> Option<Vec<SearchResult>> {
+        if let Some(g) = gen {
+            if ctx.query_gen.is_stale(g) {
+                return None;
+            }
+        }
         let kws = self.all_keywords.read().unwrap().clone();
         let q = Query::parse(raw, &kws);
         let cfg_snapshot = ctx.config.read().unwrap().clone();
@@ -73,6 +129,14 @@ impl PluginRegistry {
 
         let mut results = Vec::new();
         for plugin in &plugins {
+            if let Some(g) = gen {
+                if ctx.query_gen.is_stale(g) {
+                    return None;
+                }
+            }
+            if instant_only && !plugin.is_instant() {
+                continue;
+            }
             let meta = plugin.meta();
             if cfg_snapshot.disabled_plugins.contains(&meta.id) {
                 continue;
@@ -84,10 +148,43 @@ impl PluginRegistry {
             };
             if matches_kw {
                 results.extend(plugin.query(&q, ctx));
+                if let Some(g) = gen {
+                    if ctx.query_gen.is_stale(g) {
+                        return None;
+                    }
+                }
             }
         }
         results.sort_by(|a, b| b.score.cmp(&a.score));
-        results
+        Some(results)
+    }
+
+    pub fn query_instant_cancellable(
+        &self,
+        raw: &str,
+        ctx: &PluginContext,
+        gen: u64,
+    ) -> Option<Vec<SearchResult>> {
+        self.query_matching_cancellable(raw, ctx, true, Some(gen))
+    }
+
+    pub fn query_cancellable(
+        &self,
+        raw: &str,
+        ctx: &PluginContext,
+        gen: u64,
+    ) -> Option<Vec<SearchResult>> {
+        self.query_matching_cancellable(raw, ctx, false, Some(gen))
+    }
+
+    pub fn query_instant(&self, raw: &str, ctx: &PluginContext) -> Vec<SearchResult> {
+        self.query_matching_cancellable(raw, ctx, true, None)
+            .unwrap_or_default()
+    }
+
+    pub fn query(&self, raw: &str, ctx: &PluginContext) -> Vec<SearchResult> {
+        self.query_matching_cancellable(raw, ctx, false, None)
+            .unwrap_or_default()
     }
 }
 

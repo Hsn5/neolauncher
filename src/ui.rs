@@ -2,7 +2,9 @@ use crate::config::{push_history, Config, ThemeMode};
 use crate::everything::{find_everything_exe, get_everything_status, EverythingStatus};
 use crate::icons::plugin_badge_style;
 use crate::plugin::{fuzzy_score, PluginContext, Query, ResultAction, SearchResult};
-use crate::registry::{execute_action, ExecutionOutcome, PluginRegistry};
+use crate::registry::{
+    execute_action, DebounceCoalescer, ExecutionOutcome, PluginRegistry, DEBOUNCE_DELAY,
+};
 use crate::store::{
     fetch_store_manifest, install_store_plugin, is_store_language_compatible,
     uninstall_store_plugin, StorePlugin,
@@ -39,6 +41,7 @@ use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, HBRUSH, HDC, HFONT,
     PAINTSTRUCT, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     BeginBufferedPaint, BufferedPaintInit, BufferedPaintSetAlpha, EndBufferedPaint,
@@ -55,10 +58,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE,
     ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, HWND_TOPMOST, MSG, SWP_NOMOVE, SWP_NOZORDER,
-    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_NEO_WAKE: u32 = WM_USER + 201;
@@ -152,6 +155,18 @@ enum HubRowAction {
     None,
 }
 
+struct QueryRequest {
+    gen: u64,
+    text: String,
+}
+
+struct QueryResultMsg {
+    gen: u64,
+    query: String,
+    results: Vec<SearchResult>,
+    is_partial: bool,
+}
+
 struct D2DResources {
     _d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
@@ -175,8 +190,8 @@ struct LauncherState {
     history: Vec<String>,
     hotkey_label: String,
     reload_fn: Arc<dyn Fn() + Send + Sync>,
-    query_tx: Sender<String>,
-    result_rx: Receiver<(String, Vec<SearchResult>)>,
+    query_tx: Sender<QueryRequest>,
+    result_rx: Receiver<QueryResultMsg>,
     tray_rx: Receiver<TrayCommand>,
     status_tx: Sender<(String, bool)>,
     status_rx: Receiver<(String, bool)>,
@@ -195,6 +210,10 @@ struct LauncherState {
     d2d: Option<D2DResources>,
     current_height_dip: f32,
     last_shown: Instant,
+    last_edit_rect: (i32, i32, i32, i32),
+    last_rendered_empty: bool,
+    last_rendered_kw: Option<String>,
+    last_clipboard_text: String,
 }
 
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -783,7 +802,7 @@ impl LauncherState {
         self.layout_edit_control();
     }
 
-    fn layout_edit_control(&self) {
+    fn layout_edit_control(&mut self) {
         let w_dip = self.window_width_dip();
         let has_pill = if self.inline_edit.is_some() {
             true
@@ -803,23 +822,67 @@ impl LauncherState {
         let edit_h_dip = 26.0;
         let edit_y_dip = PAD_Y + (SEARCH_H - edit_h_dip) / 2.0 + 1.0;
 
-        unsafe {
-            let _ = MoveWindow(
-                self.edit_hwnd,
-                (left_dip * self.dpi_scale).round() as i32,
-                (edit_y_dip * self.dpi_scale).round() as i32,
-                (edit_w_dip * self.dpi_scale).round() as i32,
-                (edit_h_dip * self.dpi_scale).round() as i32,
-                true,
-            );
+        let new_rect = (
+            (left_dip * self.dpi_scale).round() as i32,
+            (edit_y_dip * self.dpi_scale).round() as i32,
+            (edit_w_dip * self.dpi_scale).round() as i32,
+            (edit_h_dip * self.dpi_scale).round() as i32,
+        );
+        if new_rect != self.last_edit_rect {
+            self.last_edit_rect = new_rect;
+            unsafe {
+                let _ = MoveWindow(
+                    self.edit_hwnd,
+                    new_rect.0,
+                    new_rect.1,
+                    new_rect.2,
+                    new_rect.3,
+                    true,
+                );
+            }
         }
     }
 
-    fn start_selection_anim(&mut self) {
-        self.anim_active = true;
-        unsafe {
-            SetTimer(self.hwnd, TIMER_ANIM_ID, 16, None);
+    fn request_redraw(&self) {
+        if is_window_visible_native(self.hwnd) {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
         }
+    }
+
+    fn hide_launcher(&mut self) {
+        if self.anim_active {
+            self.anim_active = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
+            }
+        }
+        self.hovered_idx = None;
+        self.ctx.query_gen.next();
+        hide_window_native(self.hwnd);
+    }
+
+    fn start_selection_anim(&mut self) {
+        if !is_window_visible_native(self.hwnd) {
+            return;
+        }
+        let target_y = (self.selected_idx as f32) * (ROW_H + ROW_GAP);
+        if (target_y - self.anim_sel_y).abs() < 0.6 {
+            self.anim_sel_y = target_y;
+            return;
+        }
+        if !self.anim_active {
+            self.anim_active = true;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_ANIM_ID, 16, None);
+            }
+        }
+    }
+
+    fn dispatch_query(&self, text: String) {
+        let gen = self.ctx.query_gen.next();
+        let _ = self.query_tx.send(QueryRequest { gen, text });
     }
 
     fn on_edit_changed(&mut self) {
@@ -827,9 +890,7 @@ impl LauncherState {
         if txt != self.query_text {
             self.query_text = txt.clone();
             if self.inline_edit.is_some() {
-                unsafe {
-                    let _ = InvalidateRect(self.hwnd, None, false);
-                }
+                self.request_redraw();
                 return;
             }
             self.selected_idx = 0;
@@ -837,10 +898,19 @@ impl LauncherState {
             self.anim_sel_y = 0.0;
             self.layout_edit_control();
             if self.view_mode == ViewMode::Search {
-                let _ = self.query_tx.send(txt);
-            }
-            unsafe {
-                let _ = InvalidateRect(self.hwnd, None, false);
+                let empty_now = txt.trim().is_empty();
+                let kws = self.registry.snapshot_keywords();
+                let kw_now = Query::parse(&txt, &kws).keyword;
+                let visual_shell_changed =
+                    empty_now != self.last_rendered_empty || kw_now != self.last_rendered_kw;
+                self.last_rendered_empty = empty_now;
+                self.last_rendered_kw = kw_now;
+                self.dispatch_query(txt);
+                if visual_shell_changed {
+                    self.request_redraw();
+                }
+            } else {
+                self.request_redraw();
             }
         }
     }
@@ -867,7 +937,7 @@ impl LauncherState {
         self.scroll_offset = 0;
         self.anim_sel_y = 0.0;
         if self.view_mode == ViewMode::Search {
-            let _ = self.query_tx.send(self.query_text.clone());
+            self.dispatch_query(self.query_text.clone());
         }
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);
@@ -1170,16 +1240,48 @@ impl LauncherState {
         if !self.query_text.trim().is_empty() {
             push_history(&mut self.history, &self.query_text);
         }
+        let hides_immediately = matches!(
+            action,
+            ResultAction::OpenUrl(_)
+                | ResultAction::RunExe { .. }
+                | ResultAction::RunShell { .. }
+                | ResultAction::OpenFolder(_)
+                | ResultAction::CopyText(_)
+                | ResultAction::SetBrightness(_)
+                | ResultAction::SwitchAudio(_)
+                | ResultAction::NoSleep(_)
+                | ResultAction::TriggerOcr
+                | ResultAction::Uninstall(_)
+                | ResultAction::JsonRpcAction { .. }
+                | ResultAction::SystemCommand(
+                    crate::plugin::SysCmd::Shutdown
+                        | crate::plugin::SysCmd::Restart
+                        | crate::plugin::SysCmd::Logoff
+                        | crate::plugin::SysCmd::Lock
+                        | crate::plugin::SysCmd::Sleep
+                        | crate::plugin::SysCmd::Hibernate
+                        | crate::plugin::SysCmd::EmptyRecycleBin
+                )
+        );
+        if hides_immediately {
+            self.view_mode = ViewMode::Search;
+            self.hide_launcher();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = execute_action(&action, &ctx);
+            });
+            return;
+        }
         match execute_action(&action, &self.ctx) {
             Ok(ExecutionOutcome::HideWindow(_)) => {
                 self.view_mode = ViewMode::Search;
-                hide_window_native(self.hwnd);
+                self.hide_launcher();
             }
             Ok(ExecutionOutcome::KeepOpen(msg)) => {
                 if !msg.is_empty() {
                     self.status_msg = Some((msg, Instant::now()));
                 }
-                let _ = self.query_tx.send(self.query_text.clone());
+                self.dispatch_query(self.query_text.clone());
             }
             Ok(ExecutionOutcome::SetQuery(q)) => {
                 self.view_mode = ViewMode::Search;
@@ -1205,7 +1307,7 @@ impl LauncherState {
                 let cfg_snap = self.ctx.config.read().unwrap().clone();
                 self.registry.reload(&cfg_snap);
                 self.status_msg = Some((format!("Uninstalled {}", name), Instant::now()));
-                let _ = self.query_tx.send(self.query_text.clone());
+                self.dispatch_query(self.query_text.clone());
             }
             Ok(ExecutionOutcome::ReloadCaches) => {
                 (self.reload_fn)();
@@ -2067,7 +2169,7 @@ unsafe extern "system" fn edit_subclass_proc(
         if vk == 0x1B {
             match &state.view_mode {
                 ViewMode::PluginDetail(_) => state.open_hub(HubTab::Plugins),
-                ViewMode::Search => hide_window_native(state.hwnd),
+                ViewMode::Search => state.hide_launcher(),
                 _ => {
                     state.view_mode = ViewMode::Search;
                     state.set_edit_text_raw("");
@@ -2425,6 +2527,11 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_ANIM_ID {
+                if !is_window_visible_native(hwnd) {
+                    state.anim_active = false;
+                    let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+                    return LRESULT(0);
+                }
                 let target_y = (state.selected_idx as f32) * (ROW_H + ROW_GAP);
                 let diff = target_y - state.anim_sel_y;
                 if diff.abs() < 0.6 {
@@ -2434,30 +2541,56 @@ unsafe extern "system" fn main_wnd_proc(
                 } else {
                     state.anim_sel_y += diff * 0.35;
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                state.request_redraw();
             }
             LRESULT(0)
         }
         WM_NEO_RESULTS => {
-            let mut latest = None;
-            while let Ok(pair) = state.result_rx.try_recv() {
-                latest = Some(pair);
+            let mut latest: Option<QueryResultMsg> = None;
+            while let Ok(msg_res) = state.result_rx.try_recv() {
+                if !state.ctx.query_gen.is_stale(msg_res.gen) {
+                    latest = Some(msg_res);
+                }
             }
-            if let Some((q_str, res)) = latest {
-                if q_str == state.query_text && state.view_mode == ViewMode::Search {
-                    state.results = res;
+            if let Some(msg_res) = latest {
+                if !state.ctx.query_gen.is_stale(msg_res.gen)
+                    && msg_res.query == state.query_text
+                    && state.view_mode == ViewMode::Search
+                {
+                    if msg_res.is_partial
+                        && msg_res.results.is_empty()
+                        && !msg_res.query.trim().is_empty()
+                    {
+                        return LRESULT(0);
+                    }
+                    let max_vis = state.max_results();
+                    let same_vis = state.results.len().min(max_vis)
+                        == msg_res.results.len().min(max_vis)
+                        && state
+                            .results
+                            .iter()
+                            .take(max_vis)
+                            .zip(msg_res.results.iter().take(max_vis))
+                            .all(|(a, b)| {
+                                a.id == b.id && a.title == b.title && a.subtitle == b.subtitle
+                            });
+                    state.results = msg_res.results;
                     if state.selected_idx >= state.results.len() {
                         state.selected_idx = 0;
                     }
                     state.anim_sel_y = (state.selected_idx as f32) * (ROW_H + ROW_GAP);
-                    state.sync_window_size_and_edit();
-                    let _ = InvalidateRect(hwnd, None, false);
+                    if !same_vis {
+                        state.sync_window_size_and_edit();
+                        state.request_redraw();
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_NEO_STATUS => {
+            let mut any = false;
             while let Ok((msg, should_reload)) = state.status_rx.try_recv() {
+                any = true;
                 if should_reload {
                     let cfg_snap = state.ctx.config.read().unwrap().clone();
                     state.registry.reload(&cfg_snap);
@@ -2465,13 +2598,29 @@ unsafe extern "system" fn main_wnd_proc(
                 state.status_msg = Some((msg, Instant::now()));
                 state.sync_window_size_and_edit();
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            if any {
+                state.request_redraw();
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(txt) = cb.get_text() {
+                    if txt != state.last_clipboard_text {
+                        state.last_clipboard_text = txt.clone();
+                        crate::plugins::clipboard_history::record_clipboard_text(
+                            &state.ctx.caches,
+                            txt,
+                        );
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_NEO_WAKE => {
             let toggle = wparam.0 == 1;
             if toggle && is_window_visible_native(hwnd) {
-                hide_window_native(hwnd);
+                state.hide_launcher();
             } else {
                 state.everything_status = get_everything_status();
                 let w_px = (state.window_width_dip() * state.dpi_scale).round() as i32;
@@ -2489,7 +2638,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if hide_on_blur && state.last_shown.elapsed().as_millis() >= 250 {
                     state.inline_edit = None;
                     state.view_mode = ViewMode::Search;
-                    hide_window_native(hwnd);
+                    state.hide_launcher();
                 }
             }
             LRESULT(0)
@@ -2536,11 +2685,16 @@ unsafe extern "system" fn main_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            state.paint();
+            if is_window_visible_native(hwnd) {
+                state.paint();
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = RemoveClipboardFormatListener(hwnd);
+            let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+            crate::fl_compat::shutdown_all_plugin_processes();
             let _ = DeleteObject(state.edit_font);
             let _ = DeleteObject(state.edit_brush_light);
             let _ = DeleteObject(state.edit_brush_dark);
@@ -2573,8 +2727,8 @@ pub fn run_native_ui(
         };
         RegisterClassW(&wc);
 
-        let (query_tx, query_rx) = mpsc::channel::<String>();
-        let (result_tx, result_rx) = mpsc::channel::<(String, Vec<SearchResult>)>();
+        let (query_tx, query_rx) = mpsc::channel::<QueryRequest>();
+        let (result_tx, result_rx) = mpsc::channel::<QueryResultMsg>();
         let (status_tx, status_rx) = mpsc::channel::<(String, bool)>();
 
         let state = Box::new(LauncherState {
@@ -2609,6 +2763,10 @@ pub fn run_native_ui(
             d2d: None,
             current_height_dip: PAD_Y * 2.0 + SEARCH_H,
             last_shown: Instant::now(),
+            last_edit_rect: (0, 0, 0, 0),
+            last_rendered_empty: true,
+            last_rendered_kw: None,
+            last_clipboard_text: String::new(),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -2628,6 +2786,8 @@ pub fn run_native_ui(
             Some(state_ptr as *const _),
         )
         .expect("CreateWindowExW");
+
+        let _ = AddClipboardFormatListener(hwnd);
 
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -2687,17 +2847,99 @@ pub fn run_native_ui(
 
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
-            while let Ok(mut latest) = query_rx.recv() {
-                while let Ok(newer) = query_rx.try_recv() {
-                    latest = newer;
-                }
-                let res = if latest.trim().is_empty() {
-                    Vec::new()
+            let mut debouncer: DebounceCoalescer<QueryRequest> =
+                DebounceCoalescer::new(DEBOUNCE_DELAY);
+            loop {
+                let next_input = if let Some(wait) = debouncer.time_until_ready(Instant::now()) {
+                    if wait.is_zero() {
+                        None
+                    } else {
+                        match query_rx.recv_timeout(wait) {
+                            Ok(q) => Some(q),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                 } else {
-                    registry.query(&latest, &ctx)
+                    match query_rx.recv() {
+                        Ok(q) => Some(q),
+                        Err(_) => break,
+                    }
                 };
-                let _ = result_tx.send((latest, res));
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_NEO_RESULTS, WPARAM(0), LPARAM(0));
+
+                if let Some(mut latest) = next_input {
+                    while let Ok(newer) = query_rx.try_recv() {
+                        latest = newer;
+                    }
+                    if ctx.query_gen.is_stale(latest.gen) {
+                        debouncer.cancel();
+                        continue;
+                    }
+                    if latest.text.trim().is_empty() {
+                        debouncer.cancel();
+                        if !ctx.query_gen.is_stale(latest.gen) {
+                            let _ = result_tx.send(QueryResultMsg {
+                                gen: latest.gen,
+                                query: latest.text,
+                                results: Vec::new(),
+                                is_partial: false,
+                            });
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_NEO_RESULTS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    } else {
+                        if let Some(instant) =
+                            registry.query_instant_cancellable(&latest.text, &ctx, latest.gen)
+                        {
+                            if !instant.is_empty() && !ctx.query_gen.is_stale(latest.gen) {
+                                let _ = result_tx.send(QueryResultMsg {
+                                    gen: latest.gen,
+                                    query: latest.text.clone(),
+                                    results: instant,
+                                    is_partial: true,
+                                });
+                                let _ = PostMessageW(
+                                    HWND(hwnd_raw as *mut _),
+                                    WM_NEO_RESULTS,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        if !ctx.query_gen.is_stale(latest.gen) {
+                            debouncer.push(latest, Instant::now());
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(ready_req) = debouncer.take_ready(Instant::now()) {
+                    if ctx.query_gen.is_stale(ready_req.gen) {
+                        continue;
+                    }
+                    if let Some(res) =
+                        registry.query_cancellable(&ready_req.text, &ctx, ready_req.gen)
+                    {
+                        if !ctx.query_gen.is_stale(ready_req.gen) {
+                            let _ = result_tx.send(QueryResultMsg {
+                                gen: ready_req.gen,
+                                query: ready_req.text,
+                                results: res,
+                                is_partial: false,
+                            });
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_NEO_RESULTS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
             }
         });
 

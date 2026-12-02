@@ -14,7 +14,7 @@ mod win_utils;
 use crate::config::{load_history, Config};
 use crate::everything::{get_everything_status, EverythingClient};
 use crate::icons::IconCache;
-use crate::plugin::{PluginContext, SharedCaches};
+use crate::plugin::{PluginContext, QueryGeneration, SharedCaches};
 use crate::plugins::bookmarks::BookmarksPlugin;
 use crate::plugins::clipboard_history::record_clipboard_text;
 use crate::plugins::games_launcher::GamesLauncherPlugin;
@@ -24,7 +24,7 @@ use crate::registry::PluginRegistry;
 use crate::store::fetch_store_manifest;
 use crate::ui::{run_native_ui, TrayCommand, WM_NEO_TRAY, WM_NEO_WAKE};
 use crate::win_utils::{
-    get_brightness, get_clipboard_sequence_number, list_audio_playback_devices, to_wide,
+    get_brightness, list_audio_playback_devices, to_wide,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -89,28 +89,6 @@ fn spawn_cache_warmers(
     std::thread::spawn(move || {
         if let Ok(list) = fetch_store_manifest(&http, &rt, false) {
             *c6.store_plugins.write().unwrap() = list;
-        }
-    });
-}
-
-fn spawn_clipboard_watcher(caches: Arc<SharedCaches>) {
-    std::thread::spawn(move || {
-        let mut last_seq = 0u32;
-        let mut last_text = String::new();
-        loop {
-            let seq = get_clipboard_sequence_number();
-            if seq != last_seq {
-                last_seq = seq;
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(txt) = cb.get_text() {
-                        if txt != last_text {
-                            last_text = txt.clone();
-                            record_clipboard_text(&caches, txt);
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(1000));
         }
     });
 }
@@ -321,6 +299,7 @@ fn main() {
         everything,
         http: http.clone(),
         rt: rt.handle().clone(),
+        query_gen: QueryGeneration::new(),
     };
 
     let registry = Arc::new(PluginRegistry::new(&config.read().unwrap()));
@@ -331,7 +310,6 @@ fn main() {
     }
 
     spawn_cache_warmers(caches.clone(), config.clone(), http, rt.handle().clone());
-    spawn_clipboard_watcher(caches.clone());
 
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     spawn_show_event_listener(hwnd_slot.clone());
@@ -455,6 +433,7 @@ fn main() {
             hwnd_slot.store(raw_hwnd, Ordering::Relaxed);
         },
     );
+    crate::fl_compat::shutdown_all_plugin_processes();
 }
 
 #[cfg(test)]
@@ -622,5 +601,176 @@ mod tests {
             registry::parse_uninstall_command("MsiExec.exe /X{1234-5678}"),
             ("MsiExec.exe".to_string(), "/X{1234-5678}".to_string())
         );
+    }
+
+    #[test]
+    fn test_debounce_coalescer_delays_and_coalesces() {
+        let mut debouncer = registry::DebounceCoalescer::new(Duration::from_millis(180));
+        let t0 = Instant::now();
+        debouncer.push("c".to_string(), t0);
+        debouncer.push("ch".to_string(), t0 + Duration::from_millis(60));
+        debouncer.push("chr".to_string(), t0 + Duration::from_millis(120));
+
+        assert_eq!(
+            debouncer.take_ready(t0 + Duration::from_millis(299)),
+            None
+        );
+        assert_eq!(
+            debouncer.take_ready(t0 + Duration::from_millis(300)),
+            Some("chr".to_string())
+        );
+        assert_eq!(
+            debouncer.take_ready(t0 + Duration::from_millis(500)),
+            None
+        );
+
+        debouncer.push("cancelme".to_string(), t0 + Duration::from_millis(600));
+        debouncer.cancel();
+        assert_eq!(
+            debouncer.take_ready(t0 + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_instant_plugins_calculator_and_program() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let reg = PluginRegistry::new(&cfg.read().unwrap());
+        let ctx = PluginContext {
+            config: cfg,
+            caches: Arc::new(SharedCaches::default()),
+            icons: Arc::new(IconCache::new()),
+            everything: EverythingClient::start(),
+            http: reqwest::Client::new(),
+            rt: rt.handle().clone(),
+            query_gen: QueryGeneration::new(),
+        };
+        let instant = reg.query_instant("2+2*10", &ctx);
+        assert_eq!(instant.len(), 1);
+        assert_eq!(instant[0].title, "22");
+    }
+
+    #[test]
+    fn test_query_generation_invalidates_older() {
+        let gen_ctl = QueryGeneration::new();
+        let g1 = gen_ctl.next();
+        assert!(!gen_ctl.is_stale(g1));
+        let g2 = gen_ctl.next();
+        assert!(gen_ctl.is_stale(g1));
+        assert!(!gen_ctl.is_stale(g2));
+        assert_eq!(gen_ctl.current(), g2);
+    }
+
+    #[test]
+    fn test_stale_query_cancels_remaining_plugins() {
+        use crate::plugin::{Plugin, PluginMeta, SearchResult};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AdvanceGenPlugin;
+        impl Plugin for AdvanceGenPlugin {
+            fn meta(&self) -> PluginMeta {
+                PluginMeta {
+                    id: "test-adv-gen".to_string(),
+                    name: "Advance".to_string(),
+                    description: String::new(),
+                    version: "1.0".to_string(),
+                    keywords: vec!["*".to_string()],
+                    builtin: true,
+                    usage_example: String::new(),
+                    plugin_dir: None,
+                }
+            }
+            fn query(&self, _q: &Query, ctx: &PluginContext) -> Vec<SearchResult> {
+                // Simulate a newer keystroke arriving mid-query
+                ctx.query_gen.next();
+                Vec::new()
+            }
+        }
+
+        struct CountingPlugin(Arc<AtomicUsize>);
+        impl Plugin for CountingPlugin {
+            fn meta(&self) -> PluginMeta {
+                PluginMeta {
+                    id: "test-counting".to_string(),
+                    name: "Counting".to_string(),
+                    description: String::new(),
+                    version: "1.0".to_string(),
+                    keywords: vec!["*".to_string()],
+                    builtin: true,
+                    usage_example: String::new(),
+                    plugin_dir: None,
+                }
+            }
+            fn query(&self, _q: &Query, _ctx: &PluginContext) -> Vec<SearchResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let reg = PluginRegistry {
+            plugins: RwLock::new(vec![
+                Arc::new(AdvanceGenPlugin),
+                Arc::new(CountingPlugin(count.clone())),
+            ]),
+            all_keywords: RwLock::new(Vec::new()),
+        };
+        let ctx = PluginContext {
+            config: cfg,
+            caches: Arc::new(SharedCaches::default()),
+            icons: Arc::new(IconCache::new()),
+            everything: EverythingClient::start(),
+            http: reqwest::Client::new(),
+            rt: rt.handle().clone(),
+            query_gen: QueryGeneration::new(),
+        };
+        let gen_id = ctx.query_gen.next();
+        let res = reg.query_cancellable("hello", &ctx, gen_id);
+        assert!(res.is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_persistent_plugin_reuse_and_crash_disable() {
+        use crate::fl_compat::PersistentPluginPool;
+        let pool = PersistentPluginPool::with_idle_ttl(Duration::from_millis(200));
+        let wd = std::env::temp_dir();
+
+        // 1. Reuse same persistent process across multiple JSON-RPC calls
+        let script = r#"while ($null -ne ($line = [Console]::In.ReadLine())) { Write-Output ('{"result":[{"Title":"' + $PID + '"}]}') }"#;
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script.to_string(),
+        ];
+        let r1 = pool
+            .invoke_command("ps-echo", "powershell.exe", &args, &wd, serde_json::json!({"method": "query", "parameters": ["a"]}))
+            .expect("first call succeeds");
+        let r2 = pool
+            .invoke_command("ps-echo", "powershell.exe", &args, &wd, serde_json::json!({"method": "query", "parameters": ["b"]}))
+            .expect("second call succeeds");
+        let pid1 = r1["result"][0]["Title"].as_str().unwrap();
+        let pid2 = r2["result"][0]["Title"].as_str().unwrap();
+        assert_eq!(pid1, pid2, "persistent child process should be reused");
+        assert!(pool.has_live_process("ps-echo"));
+
+        // 2. Idle TTL kills the live process cleanly
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(!pool.has_live_process("ps-echo"), "idle reaper should stop expired child");
+
+        // 3. Crash once -> restart once; fail twice -> disable plugin
+        let crash_args = vec!["/C".to_string(), "exit".to_string(), "1".to_string()];
+        let c1 = pool.invoke_command("crash-test", "cmd.exe", &crash_args, &wd, serde_json::json!({"method": "query"}));
+        assert!(c1.is_none());
+        assert!(pool.is_disabled("crash-test"), "plugin should be disabled after failing twice");
+        pool.shutdown_all();
     }
 }

@@ -234,8 +234,10 @@ pub fn push_history(history: &mut Vec<String>, query: &str) {
     history.retain(|item| item != q);
     history.insert(0, q.to_string());
     history.truncate(50);
-    let _ = fs::create_dir_all(Config::app_data_dir());
     if let Ok(json) = serde_json::to_string_pretty(history) {
-        let _ = fs::write(Config::history_path(), json);
+        std::thread::spawn(move || {
+            let _ = fs::create_dir_all(Config::app_data_dir());
+            let _ = fs::write(Config::history_path(), json);
+        });
     }
 }

@@ -1,3 +1,4 @@
+use crate::plugin::QueryGeneration;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ pub const EVERYTHING_IPC_COPYDATA_QUERY2W: usize = 18;
 pub const EVERYTHING_IPC_QUERY2_REQUEST_NAME: u32 = 0x00000001;
 pub const EVERYTHING_IPC_QUERY2_REQUEST_PATH: u32 = 0x00000002;
 pub const EVERYTHING_IPC_QUERY2_REQUEST_SIZE: u32 = 0x00000010;
+#[allow(dead_code)]
 pub const EVERYTHING_IPC_SORT_NAME_ASCENDING: u32 = 1;
 pub const EVERYTHING_IPC_SORT_RUN_COUNT_DESCENDING: u32 = 17;
 pub const EVERYTHING_IPC_FOLDER: u32 = 0x00000001;
@@ -245,6 +247,7 @@ pub fn parse_list2(data: &[u8]) -> Vec<EverythingItem> {
 struct IpcRequest {
     query: String,
     max_results: u32,
+    cancel: Option<(QueryGeneration, u64)>,
     reply_tx: Sender<Result<Vec<EverythingItem>, EverythingStatus>>,
 }
 
@@ -357,9 +360,14 @@ impl EverythingClient {
                 let mut msg = MSG::default();
                 let deadline = std::time::Instant::now() + Duration::from_millis(800);
                 while reply_box.items.is_none() && std::time::Instant::now() < deadline {
+                    if let Some((ref gen_ctl, gen_id)) = req.cancel {
+                        if gen_ctl.is_stale(gen_id) {
+                            break;
+                        }
+                    }
                     let _ = PostMessageW(reply_hwnd, WM_USER + 99, WPARAM(0), LPARAM(0));
                     if GetMessageW(&mut msg, reply_hwnd, 0, 0).as_bool() {
-                        TranslateMessage(&msg);
+                        let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
                     if msg.message == WM_USER + 99 && reply_box.items.is_none() {
@@ -381,12 +389,28 @@ impl EverythingClient {
         max_results: u32,
         timeout: Duration,
     ) -> Result<Vec<EverythingItem>, EverythingStatus> {
+        self.search_cancellable(query, max_results, timeout, None)
+    }
+
+    pub fn search_cancellable(
+        &self,
+        query: &str,
+        max_results: u32,
+        timeout: Duration,
+        cancel: Option<(QueryGeneration, u64)>,
+    ) -> Result<Vec<EverythingItem>, EverythingStatus> {
+        if let Some((ref gen_ctl, gen_id)) = cancel {
+            if gen_ctl.is_stale(gen_id) {
+                return Ok(Vec::new());
+            }
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         if self
             .tx
             .send(IpcRequest {
                 query: query.to_string(),
                 max_results,
+                cancel,
                 reply_tx,
             })
             .is_err()
