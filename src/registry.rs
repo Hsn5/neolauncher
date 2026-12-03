@@ -379,6 +379,37 @@ pub fn execute_action(
                 "Snipping Tool opened — capture region to OCR to clipboard".to_string(),
             ))
         }
+        ResultAction::TogglePinWindow { hwnd, title, pin } => {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            };
+            let z = if *pin { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(*hwnd as *mut _),
+                    z,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            Ok(ExecutionOutcome::HideWindow(if *pin {
+                format!("Pinned to top: {}", title)
+            } else {
+                format!("Unpinned: {}", title)
+            }))
+        }
+        ResultAction::SendToAntigravity { prompt, submit } => {
+            crate::plugins::antigravity::send_prompt_to_antigravity(prompt, *submit)?;
+            Ok(ExecutionOutcome::HideWindow(if *submit {
+                "Sent prompt to Antigravity".to_string()
+            } else {
+                "Pasted prompt to Antigravity".to_string()
+            }))
+        }
         ResultAction::Uninstall(cmd) => {
             let (exe, args) = parse_uninstall_command(cmd);
             let args_vec = if args.is_empty() {

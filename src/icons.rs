@@ -381,6 +381,8 @@ pub fn plugin_badge_style(plugin_id: &str) -> ((u8, u8, u8), &'static str) {
         "eb0c1059-1824-4fa6-b04e-aaeb4303cbe1" => ((202, 138, 4), "SB"),
         "4D5DF575E4964C6AAADCF86134F09CC0" => ((27, 40, 56), "STM"),
         "dd2fd217-e332-4fbd-9012-4940e08d41a7" => ((190, 18, 60), "UNI"),
+        "9c7e4a2b-1f8d-4e3a-9b6c-2d5f8a1e7c3b" => ((225, 29, 72), "PIN"),
+        "a4d9f12c-8b3e-4c7a-9e12-5f6a7b8c9d0e" => ((99, 102, 241), "AGY"),
         _ => ((71, 85, 105), "PLG"),
     }
 }

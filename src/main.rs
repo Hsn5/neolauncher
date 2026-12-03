@@ -250,6 +250,8 @@ fn run_diag(registry: &PluginRegistry, ctx: &PluginContext, out_path: &str) {
         "ns 30m",
         "sb 75",
         "uni ",
+        "pin ",
+        "agy hello",
         "guide ",
         "store calc",
     ];
@@ -772,5 +774,48 @@ mod tests {
         assert!(c1.is_none());
         assert!(pool.is_disabled("crash-test"), "plugin should be disabled after failing twice");
         pool.shutdown_all();
+    }
+
+    #[test]
+    fn test_pin_window_plugin_registered() {
+        let cfg = Config::default();
+        let reg = PluginRegistry::new(&cfg);
+        let metas = reg.snapshot_metas();
+        assert!(
+            metas
+                .iter()
+                .any(|m| m.id == crate::plugins::pin_window::PIN_PLUGIN_ID
+                    && m.keywords.iter().any(|k| k.eq_ignore_ascii_case("pin"))),
+            "Pin to Top plugin should be registered with keyword 'pin'"
+        );
+        let kws = reg.snapshot_keywords();
+        let q = Query::parse("PIN chrome", &kws);
+        assert_eq!(q.keyword.as_deref(), Some("pin"));
+        assert_eq!(q.search, "chrome");
+    }
+
+    #[test]
+    fn test_antigravity_plugin_registered_and_query() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let reg = PluginRegistry::new(&cfg.read().unwrap());
+        let ctx = PluginContext {
+            config: cfg,
+            caches: Arc::new(SharedCaches::default()),
+            icons: Arc::new(IconCache::new()),
+            everything: EverythingClient::start(),
+            http: reqwest::Client::new(),
+            rt: rt.handle().clone(),
+            query_gen: QueryGeneration::new(),
+        };
+        let res = reg.query("agy fix build error", &ctx);
+        assert_eq!(res.len(), 2);
+        assert!(res[0].title.contains("Send to Antigravity: fix build error"));
+        assert!(matches!(
+            res[0].action,
+            crate::plugin::ResultAction::SendToAntigravity { submit: true, .. }
+        ));
     }
 }

@@ -155,6 +155,15 @@ pub enum ResultAction {
     MediaKey(MediaCommand),
     NoSleep(NoSleepCommand),
     TriggerOcr,
+    TogglePinWindow {
+        hwnd: isize,
+        title: String,
+        pin: bool,
+    },
+    SendToAntigravity {
+        prompt: String,
+        submit: bool,
+    },
     Uninstall(String),
     SystemCommand(SysCmd),
     Autocomplete(String),

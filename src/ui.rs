@@ -1251,6 +1251,8 @@ impl LauncherState {
                 | ResultAction::SwitchAudio(_)
                 | ResultAction::NoSleep(_)
                 | ResultAction::TriggerOcr
+                | ResultAction::TogglePinWindow { .. }
+                | ResultAction::SendToAntigravity { .. }
                 | ResultAction::Uninstall(_)
                 | ResultAction::JsonRpcAction { .. }
                 | ResultAction::SystemCommand(
