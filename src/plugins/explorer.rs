@@ -139,10 +139,13 @@ impl Plugin for ExplorerPlugin {
             }
 
             let max_res = ctx.config.read().unwrap().everything_max_results.max(8);
-            return match ctx
-                .everything
-                .search(search, max_res, Duration::from_millis(900))
-            {
+            let gen_id = ctx.query_gen.current();
+            return match ctx.everything.search_cancellable(
+                search,
+                max_res,
+                Duration::from_millis(900),
+                Some((ctx.query_gen.clone(), gen_id)),
+            ) {
                 Ok(items) => items
                     .into_iter()
                     .enumerate()
@@ -329,10 +332,13 @@ impl Plugin for ExplorerPlugin {
         };
         let search = q.search.trim();
         if ev_enabled && search.len() >= 2 {
-            if let Ok(items) = ctx
-                .everything
-                .search(search, ev_max, Duration::from_millis(600))
-            {
+            let gen_id = ctx.query_gen.current();
+            if let Ok(items) = ctx.everything.search_cancellable(
+                search,
+                ev_max,
+                Duration::from_millis(600),
+                Some((ctx.query_gen.clone(), gen_id)),
+            ) {
                 return items
                     .into_iter()
                     .enumerate()

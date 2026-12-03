@@ -100,6 +100,10 @@ impl Plugin for ProgramPlugin {
         }
     }
 
+    fn is_instant(&self) -> bool {
+        true
+    }
+
     fn query(&self, q: &Query, ctx: &PluginContext) -> Vec<SearchResult> {
         if q.keyword.is_some() || q.search.trim().is_empty() {
             return Vec::new();

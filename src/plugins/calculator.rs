@@ -72,6 +72,10 @@ impl Plugin for CalculatorPlugin {
         }
     }
 
+    fn is_instant(&self) -> bool {
+        true
+    }
+
     fn query(&self, q: &Query, _ctx: &PluginContext) -> Vec<SearchResult> {
         if q.keyword.is_some() {
             return Vec::new();
