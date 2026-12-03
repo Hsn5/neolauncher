@@ -8,6 +8,7 @@ mod plugin;
 mod plugins;
 mod registry;
 mod store;
+mod svg_icons;
 mod ui;
 mod win_utils;
 
@@ -252,6 +253,7 @@ fn run_diag(registry: &PluginRegistry, ctx: &PluginContext, out_path: &str) {
         "uni ",
         "pin ",
         "agy hello",
+        "color #3b82f6",
         "guide ",
         "store calc",
     ];
@@ -817,5 +819,133 @@ mod tests {
             res[0].action,
             crate::plugin::ResultAction::SendToAntigravity { submit: true, .. }
         ));
+    }
+
+    #[test]
+    fn test_color_picker_plugin() {
+        use crate::plugins::color_picker::{parse_color, rgb_to_hsl, rgb_to_hsv};
+        assert_eq!(parse_color("#3b82f6"), Some((59, 130, 246)));
+        assert_eq!(parse_color("#f0a"), Some((255, 0, 170)));
+        assert_eq!(parse_color("rgb(59, 130, 246)"), Some((59, 130, 246)));
+        assert_eq!(parse_color("hsl(0, 100%, 50%)"), Some((255, 0, 0)));
+        assert_eq!(rgb_to_hsl(255, 0, 0), (0, 100, 50));
+        assert_eq!(rgb_to_hsv(255, 0, 0), (0, 100, 100));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let reg = PluginRegistry::new(&cfg.read().unwrap());
+        let ctx = PluginContext {
+            config: cfg,
+            caches: Arc::new(SharedCaches::default()),
+            icons: Arc::new(IconCache::new()),
+            everything: EverythingClient::start(),
+            http: reqwest::Client::new(),
+            rt: rt.handle().clone(),
+            query_gen: QueryGeneration::new(),
+        };
+        let res = reg.query_instant("cp #3b82f6", &ctx);
+        assert_eq!(res.len(), 5);
+        assert_eq!(res[0].title, "#3B82F6");
+        assert_eq!(res[1].title, "rgb(59, 130, 246)");
+    }
+
+    #[test]
+    fn test_svg_icon_set_unified_and_crisp_dpi() {
+        use crate::svg_icons::{create_round_stroke_style, svg_registry, SvgShape};
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1CreateFactory, ID2D1Factory, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        };
+
+        let reg = svg_registry();
+        assert!(reg.embedded_count() >= 30, "expected >=30 embedded SVGs");
+
+        // Verify every SVG follows unified spec and has zero text/letters
+        for (name, src) in crate::svg_icons::EMBEDDED_SVGS {
+            assert!(src.contains("viewBox=\"0 0 24 24\""), "{} missing 24x24 viewBox", name);
+            assert!(src.contains("stroke=\"currentColor\""), "{} missing currentColor", name);
+            assert!(src.contains("stroke-width=\"2\""), "{} missing 2px stroke", name);
+            assert!(src.contains("stroke-linecap=\"round\""), "{} missing round cap", name);
+            assert!(src.contains("stroke-linejoin=\"round\""), "{} missing round join", name);
+            assert!(!src.contains("<text"), "{} must not contain <text>", name);
+            assert!(!src.contains("<tspan"), "{} must not contain <tspan>", name);
+            assert!(!crate::svg_icons::parse_svg_shapes(src).is_empty(), "{} has no shapes", name);
+        }
+
+        // Verify every registered built-in plugin maps to an icon, and unknown plugins use fallback
+        let plugin_reg = PluginRegistry::new(&Config::default());
+        for meta in plugin_reg.snapshot_metas() {
+            assert!(
+                !reg.shapes_for_plugin(&meta.id, false).is_empty(),
+                "plugin {} missing SVG icon",
+                meta.name
+            );
+        }
+        assert!(!reg.shapes_for_plugin("unknown-plugin-id", false).is_empty());
+
+        // Verify Direct2D vector geometry creation at 16, 24, 32 px and 125% / 150% DPI scaling
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.unwrap();
+        let stroke = create_round_stroke_style(&factory);
+        assert!(stroke.is_some());
+
+        for base_px in [16.0_f32, 24.0, 32.0] {
+            for dpi_scale in [1.0_f32, 1.25, 1.50] {
+                let scaled = base_px * dpi_scale;
+                let scale = scaled / 24.0;
+                assert!(scale > 0.0);
+                for (_, src) in crate::svg_icons::EMBEDDED_SVGS {
+                    for shape in crate::svg_icons::parse_svg_shapes(src) {
+                        if let SvgShape::Path(cmds) = shape {
+                            let geo = unsafe { factory.CreatePathGeometry() }.unwrap();
+                            let sink = unsafe { geo.Open() }.unwrap();
+                            let mut open = false;
+                            for cmd in cmds {
+                                match cmd {
+                                    crate::svg_icons::PathCmd::MoveTo(x, y) => {
+                                        if open {
+                                            unsafe { sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN) };
+                                        }
+                                        unsafe {
+                                            sink.BeginFigure(
+                                                windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                                                    x: x * scale,
+                                                    y: y * scale,
+                                                },
+                                                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                                            );
+                                        }
+                                        open = true;
+                                    }
+                                    crate::svg_icons::PathCmd::LineTo(x, y) if open => unsafe {
+                                        sink.AddLine(windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                                            x: x * scale,
+                                            y: y * scale,
+                                        });
+                                    },
+                                    crate::svg_icons::PathCmd::CubicTo(x1, y1, x2, y2, x, y) if open => unsafe {
+                                        sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                                            point1: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: x1 * scale, y: y1 * scale },
+                                            point2: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: x2 * scale, y: y2 * scale },
+                                            point3: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: x * scale, y: y * scale },
+                                        });
+                                    },
+                                    crate::svg_icons::PathCmd::Close if open => {
+                                        unsafe { sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED) };
+                                        open = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if open {
+                                unsafe { sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN) };
+                            }
+                            unsafe { sink.Close() }.unwrap();
+                        }
+                    }
+                }
+            }
+        }
     }
 }

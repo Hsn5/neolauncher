@@ -164,6 +164,7 @@ pub enum ResultAction {
         prompt: String,
         submit: bool,
     },
+    PickScreenColor,
     Uninstall(String),
     SystemCommand(SysCmd),
     Autocomplete(String),

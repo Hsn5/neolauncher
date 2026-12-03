@@ -353,40 +353,6 @@ pub fn extract_icon_for_path(path: &str, is_folder: bool) -> Option<IconBgra> {
     extract_shell_extralarge_icon(path, true, is_folder)
 }
 
-/// Plugin badge metadata (RGBA/RGB accent + crisp short label) for non-file plugins.
-pub fn plugin_badge_style(plugin_id: &str) -> ((u8, u8, u8), &'static str) {
-    match plugin_id {
-        "791FC278BA414111B8D1886DFE447410" => ((0, 103, 192), "APP"),
-        "572be03c74c642baae319fc283e561a8" => ((217, 119, 6), "DIR"),
-        "CEA0FDFC6D3B4085823D60DC76F28855" => ((16, 185, 129), "="),
-        "565B73353DBF4806919830B9202EE3BF" => ((14, 165, 233), "WEB"),
-        "0308FD86DE0A4DEE8D62B9B535370992" => ((37, 99, 235), "URL"),
-        "CEA08895D2544B019B2E9C5009600DF4" => ((220, 38, 38), "SYS"),
-        "D409510CD0D2481F853690A07E6DC426" => ((30, 41, 59), ">_"),
-        "b64d0a79-329a-48b0-b53f-d658318a1bf6" => ((185, 28, 28), "KILL"),
-        "0ECADE17459B49F587BF81DC3A125110" => ((234, 88, 12), "BM"),
-        "5043CETYU6A748679OPA02D27D99677A" => ((71, 85, 105), "SET"),
-        "6A122269676E40EB86EB543B945932B9" => ((124, 58, 237), "?"),
-        "9f8f9b14-2518-4907-b211-35ab6290dee7" => ((109, 40, 217), "PM"),
-        "C04175CF5284406DAA9E30A85EC7DA76" => ((8, 145, 178), "AUD"),
-        "9E3D73EA-6618-40B4-AA2A-60F6F60CDD15" => ((217, 119, 6), "BNB"),
-        "8025ce8b-b1ce-49cd-af48-b343a0df8606" => ((79, 70, 229), "CB"),
-        "e840a588-fc41-4d80-94a0-88739e529172" => ((219, 39, 119), "OCR"),
-        "B9B8174812E4474D96C148317BE2BFB7" => ((2, 132, 199), "RD"),
-        "54545DC7B3A542DBB6C7DA50DEAD455B" => ((147, 51, 234), "GM"),
-        "81b8c8c8-72ef-427c-a9c1-17cf8f1c766c" => ((13, 148, 136), "TR"),
-        "3361362c-97e0-46f3-9461-31d24975f0a9" => ((22, 163, 74), "MAP"),
-        "C7529F50-2A71-441D-8200-D5C3BCAADAB2" => ((192, 38, 211), "MC"),
-        "9EE99C394F05429991E286E4731BAB81" => ((217, 119, 6), "NS"),
-        "eb0c1059-1824-4fa6-b04e-aaeb4303cbe1" => ((202, 138, 4), "SB"),
-        "4D5DF575E4964C6AAADCF86134F09CC0" => ((27, 40, 56), "STM"),
-        "dd2fd217-e332-4fbd-9012-4940e08d41a7" => ((190, 18, 60), "UNI"),
-        "9c7e4a2b-1f8d-4e3a-9b6c-2d5f8a1e7c3b" => ((225, 29, 72), "PIN"),
-        "a4d9f12c-8b3e-4c7a-9e12-5f6a7b8c9d0e" => ((99, 102, 241), "AGY"),
-        _ => ((71, 85, 105), "PLG"),
-    }
-}
-
 pub fn _unused_size_marker() -> SIZE {
     SIZE { cx: 48, cy: 48 }
 }
