@@ -4,6 +4,7 @@ pub mod binance;
 pub mod bookmarks;
 pub mod calculator;
 pub mod clipboard_history;
+pub mod color_picker;
 pub mod explorer;
 pub mod flow_ocr;
 pub mod games_launcher;
@@ -57,6 +58,7 @@ pub fn build_all_plugins() -> Vec<Arc<dyn Plugin>> {
         Arc::new(no_sleep::NoSleepPlugin),
         Arc::new(pin_window::PinWindowPlugin),
         Arc::new(antigravity::AntigravityPlugin),
+        Arc::new(color_picker::ColorPickerPlugin),
         Arc::new(screen_brightness::ScreenBrightnessPlugin),
         Arc::new(steam_search::SteamSearchPlugin),
         Arc::new(uninstaller::UninstallerPlugin),
