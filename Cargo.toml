@@ -8,6 +8,8 @@ description = "Native Windows 11 Rust launcher with Direct2D Rofi Light Mica UI,
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Foundation_Numerics",
+    "Media_Control",
+    "Storage_Streams",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
@@ -44,7 +46,7 @@ walkdir = "2"
 winreg = "0.52"
 urlencoding = "2"
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tray-icon = "0.19"
 global-hotkey = "0.6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
