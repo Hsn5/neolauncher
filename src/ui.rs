@@ -1,6 +1,5 @@
 use crate::config::{push_history, Config, ThemeMode};
 use crate::everything::{find_everything_exe, get_everything_status, EverythingStatus};
-use crate::icons::plugin_badge_style;
 use crate::plugin::{fuzzy_score, PluginContext, Query, ResultAction, SearchResult};
 use crate::registry::{
     execute_action, DebounceCoalescer, ExecutionOutcome, PluginRegistry, DEBOUNCE_DELAY,
@@ -26,8 +25,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget,
-    D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    ID2D1StrokeStyle, D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -68,6 +68,7 @@ pub const WM_NEO_WAKE: u32 = WM_USER + 201;
 pub const WM_NEO_RESULTS: u32 = WM_USER + 202;
 pub const WM_NEO_TRAY: u32 = WM_USER + 203;
 pub const WM_NEO_STATUS: u32 = WM_USER + 204;
+pub const WM_NEO_COLOR_PICKED: u32 = WM_USER + 205;
 const TIMER_ANIM_ID: usize = 1;
 const EDIT_ID: usize = 1001;
 
@@ -170,6 +171,7 @@ struct QueryResultMsg {
 
 struct D2DResources {
     d2d_factory: ID2D1Factory,
+    round_stroke: Option<ID2D1StrokeStyle>,
     _dwrite_factory: IDWriteFactory,
     target: ID2D1HwndRenderTarget,
     fmt_title: IDWriteTextFormat,
@@ -328,8 +330,10 @@ impl LauncherState {
                 return;
             };
 
+            let round_stroke = crate::svg_icons::create_round_stroke_style(&d2d_factory);
             self.d2d = Some(D2DResources {
                 d2d_factory,
+                round_stroke,
                 _dwrite_factory: dwrite_factory,
                 target,
                 fmt_title,
@@ -1293,6 +1297,29 @@ impl LauncherState {
         if !self.query_text.trim().is_empty() {
             push_history(&mut self.history, &self.query_text);
         }
+        if matches!(action, ResultAction::PickScreenColor) {
+            self.view_mode = ViewMode::Search;
+            self.hide_launcher();
+            let hwnd_raw = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                if let Some((r, g, b)) = crate::plugins::color_picker::pick_screen_color_blocking() {
+                    let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(hex);
+                    }
+                    let packed = ((r as usize) << 16) | ((g as usize) << 8) | (b as usize);
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_NEO_COLOR_PICKED,
+                            WPARAM(packed),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+            return;
+        }
         let hides_immediately = matches!(
             action,
             ResultAction::OpenUrl(_)
@@ -1444,6 +1471,9 @@ impl LauncherState {
             for i in 0..visible_n {
                 let r = &self.results[i];
                 if let Some(ref p) = r.icon_path {
+                    if p.starts_with("swatch:#") {
+                        continue;
+                    }
                     let already = self
                         .d2d
                         .as_ref()
@@ -2017,7 +2047,20 @@ impl LauncherState {
 
                         let mut drew_bmp = false;
                         if let Some(ref p) = res.icon_path {
-                            if let Some(Some(bmp)) = d2d.bitmaps.get(p) {
+                            if let Some(hex) = p.strip_prefix("swatch:#") {
+                                if let Some((sr, sg, sb)) = crate::plugins::color_picker::parse_color(hex) {
+                                    if let Ok(b_sw) = target.CreateSolidColorBrush(&rgba(sr, sg, sb, 1.0), None) {
+                                        let sw_rr = D2D1_ROUNDED_RECT {
+                                            rect: icon_rect,
+                                            radiusX: 8.0,
+                                            radiusY: 8.0,
+                                        };
+                                        target.FillRoundedRectangle(&sw_rr, &b_sw);
+                                        target.DrawRoundedRectangle(&sw_rr, &b_shell_border, 1.0, None);
+                                        drew_bmp = true;
+                                    }
+                                }
+                            } else if let Some(Some(bmp)) = d2d.bitmaps.get(p) {
                                 target.DrawBitmap(
                                     bmp,
                                     Some(&icon_rect),
@@ -2029,30 +2072,27 @@ impl LauncherState {
                             }
                         }
                         if !drew_bmp {
-                            let ((br, bg, bb), tag) = plugin_badge_style(&res.plugin_id);
-                            if let Ok(b_bg) =
-                                target.CreateSolidColorBrush(&rgba(br, bg, bb, 0.92), None)
-                            {
-                                if let Ok(b_fg) =
-                                    target.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
-                                {
-                                    let badge_rr = D2D1_ROUNDED_RECT {
-                                        rect: icon_rect,
-                                        radiusX: 8.0,
-                                        radiusY: 8.0,
-                                    };
-                                    target.FillRoundedRectangle(&badge_rr, &b_bg);
-                                    let tag_w = to_wide(tag);
-                                    target.DrawText(
-                                        &tag_w[..tag_w.len() - 1],
-                                        &d2d.fmt_badge,
-                                        &icon_rect,
-                                        &b_fg,
-                                        Default::default(),
-                                        Default::default(),
-                                    );
-                                }
-                            }
+                            let svg_rect = D2D_RECT_F {
+                                left: icon_rect.left + 4.0,
+                                top: icon_rect.top + 4.0,
+                                right: icon_rect.right - 4.0,
+                                bottom: icon_rect.bottom - 4.0,
+                            };
+                            let shapes = crate::svg_icons::svg_registry()
+                                .shapes_for_plugin(&res.plugin_id, res.is_folder);
+                            let icon_brush: &ID2D1Brush = if i == self.selected_idx {
+                                &b_acc
+                            } else {
+                                &b_pri
+                            };
+                            crate::svg_icons::draw_svg_shapes(
+                                target,
+                                &d2d.d2d_factory,
+                                d2d.round_stroke.as_ref(),
+                                shapes,
+                                svg_rect,
+                                icon_brush,
+                            );
                         }
 
                         let text_left = PAD_X + 60.0;
@@ -2974,6 +3014,22 @@ unsafe extern "system" fn main_wnd_proc(
             if any {
                 state.request_redraw();
             }
+            LRESULT(0)
+        }
+        WM_NEO_COLOR_PICKED => {
+            let packed = wparam.0;
+            let r = ((packed >> 16) & 0xFF) as u8;
+            let g = ((packed >> 8) & 0xFF) as u8;
+            let b = (packed & 0xFF) as u8;
+            let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+            state.view_mode = ViewMode::Search;
+            state.status_msg = Some((format!("Copied {}", hex), Instant::now()));
+            let w_px = (state.window_width_dip() * state.dpi_scale).round() as i32;
+            state.last_shown = Instant::now();
+            show_and_focus_window_native(hwnd, w_px);
+            state.set_query_text(&format!("color {}", hex));
+            let _ = SetFocus(state.edit_hwnd);
+            state.request_redraw();
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {

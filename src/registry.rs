@@ -410,6 +410,17 @@ pub fn execute_action(
                 "Pasted prompt to Antigravity".to_string()
             }))
         }
+        ResultAction::PickScreenColor => {
+            if let Some((r, g, b)) = crate::plugins::color_picker::pick_screen_color_blocking() {
+                let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(hex.clone());
+                }
+                Ok(ExecutionOutcome::HideWindow(format!("Picked {}", hex)))
+            } else {
+                Ok(ExecutionOutcome::HideWindow("Color pick cancelled".to_string()))
+            }
+        }
         ResultAction::Uninstall(cmd) => {
             let (exe, args) = parse_uninstall_command(cmd);
             let args_vec = if args.is_empty() {
