@@ -21,11 +21,11 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget,
     D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
@@ -80,6 +80,7 @@ const HUB_TAB_H: f32 = 30.0;
 const HUB_ROW_H: f32 = 48.0;
 const HUB_ROW_GAP: f32 = 4.0;
 const MAX_HUB_ROWS: usize = 7;
+const MEDIA_CARD_H: f32 = 88.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -168,7 +169,7 @@ struct QueryResultMsg {
 }
 
 struct D2DResources {
-    _d2d_factory: ID2D1Factory,
+    d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
     target: ID2D1HwndRenderTarget,
     fmt_title: IDWriteTextFormat,
@@ -200,6 +201,8 @@ struct LauncherState {
     selected_idx: usize,
     scroll_offset: usize,
     hovered_idx: Option<usize>,
+    hovered_media_btn: Option<usize>,
+    now_playing: Option<crate::plugins::media_control::NowPlayingInfo>,
     view_mode: ViewMode,
     inline_edit: Option<(InlineEditField, String)>,
     context_idx: usize,
@@ -326,7 +329,7 @@ impl LauncherState {
             };
 
             self.d2d = Some(D2DResources {
-                _d2d_factory: d2d_factory,
+                d2d_factory,
                 _dwrite_factory: dwrite_factory,
                 target,
                 fmt_title,
@@ -749,16 +752,61 @@ impl LauncherState {
         }
     }
 
+    fn show_media_card(&self) -> bool {
+        if self.view_mode != ViewMode::Search {
+            return false;
+        }
+        let kws = self.registry.snapshot_keywords();
+        let kw = Query::parse(&self.query_text, &kws).keyword;
+        kw.as_deref().map(|k| k.eq_ignore_ascii_case("mc")).unwrap_or(false)
+            || self
+                .results
+                .first()
+                .map(|r| r.plugin_id == crate::plugins::media_control::MEDIA_PLUGIN_ID)
+                .unwrap_or(false)
+    }
+
+    fn search_results_top_dip(&self) -> f32 {
+        let body_top = PAD_Y + SEARCH_H + 10.0;
+        if self.show_media_card() {
+            body_top + MEDIA_CARD_H + 8.0
+        } else {
+            body_top
+        }
+    }
+
+    fn media_card_button_rect(&self, idx: usize) -> D2D_RECT_F {
+        let w_dip = self.window_width_dip();
+        let card_top = PAD_Y + SEARCH_H + 10.0;
+        let btn_size = 32.0;
+        let gap = 8.0;
+        let total_w = 4.0 * btn_size + 3.0 * gap;
+        let start_x = w_dip - PAD_X - 14.0 - total_w;
+        let bx = start_x + (idx as f32) * (btn_size + gap);
+        let by = card_top + (MEDIA_CARD_H - btn_size) / 2.0;
+        D2D_RECT_F {
+            left: bx,
+            top: by,
+            right: bx + btn_size,
+            bottom: by + btn_size,
+        }
+    }
+
     fn compute_target_height_dip(&self) -> f32 {
         let base = PAD_Y * 2.0 + SEARCH_H;
         match &self.view_mode {
             ViewMode::Search => {
                 let n = self.results.len().min(self.max_results());
+                let media_h = if self.show_media_card() {
+                    MEDIA_CARD_H + 8.0
+                } else {
+                    0.0
+                };
                 let status_h = if self.status_msg.is_some() { 22.0 } else { 0.0 };
                 if n == 0 {
-                    base + status_h
+                    base + media_h + status_h
                 } else {
-                    base + 10.0 + (n as f32) * (ROW_H + ROW_GAP) + status_h
+                    base + 10.0 + media_h + (n as f32) * (ROW_H + ROW_GAP) + status_h
                 }
             }
             ViewMode::ContextMenu => {
@@ -905,6 +953,11 @@ impl LauncherState {
                     empty_now != self.last_rendered_empty || kw_now != self.last_rendered_kw;
                 self.last_rendered_empty = empty_now;
                 self.last_rendered_kw = kw_now;
+                if self.show_media_card() {
+                    self.now_playing = crate::plugins::media_control::get_now_playing(false);
+                } else {
+                    self.now_playing = None;
+                }
                 self.dispatch_query(txt);
                 if visual_shell_changed {
                     self.request_redraw();
@@ -1283,6 +1336,10 @@ impl LauncherState {
                 if !msg.is_empty() {
                     self.status_msg = Some((msg, Instant::now()));
                 }
+                if self.show_media_card() {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    self.now_playing = crate::plugins::media_control::get_now_playing(true);
+                }
                 self.dispatch_query(self.query_text.clone());
             }
             Ok(ExecutionOutcome::SetQuery(q)) => {
@@ -1360,8 +1417,29 @@ impl LauncherState {
         let kws = self.registry.snapshot_keywords();
         let kw = Query::parse(&self.query_text, &kws).keyword;
 
+        let show_mc = self.show_media_card();
+        let now_playing = if show_mc { self.now_playing.clone() } else { None };
         let visible_n = self.results.len().min(max_res);
         let mut extracted_icons: Vec<(String, crate::icons::IconBgra)> = Vec::new();
+        if let Some(ref np) = now_playing {
+            if let Some(ref bgra_bytes) = np.art_bgra {
+                let already = self
+                    .d2d
+                    .as_ref()
+                    .map(|d| d.bitmaps.contains_key(&np.art_key))
+                    .unwrap_or(false);
+                if !already {
+                    extracted_icons.push((
+                        np.art_key.clone(),
+                        crate::icons::IconBgra {
+                            width: np.art_w,
+                            height: np.art_h,
+                            bgra: bgra_bytes.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         if self.view_mode == ViewMode::Search {
             for i in 0..visible_n {
                 let r = &self.results[i];
@@ -1625,11 +1703,270 @@ impl LauncherState {
             }
 
             let body_top = PAD_Y + SEARCH_H + 10.0;
+            if show_mc {
+                let card_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: PAD_X,
+                        top: body_top,
+                        right: w_dip - PAD_X,
+                        bottom: body_top + MEDIA_CARD_H,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                target.FillRoundedRectangle(&card_rr, &b_card);
+                target.DrawRoundedRectangle(&card_rr, &b_shell_border, 1.0, None);
+
+                let art_rect = D2D_RECT_F {
+                    left: PAD_X + 14.0,
+                    top: body_top + 14.0,
+                    right: PAD_X + 74.0,
+                    bottom: body_top + 74.0,
+                };
+                let mut drew_art = false;
+                if let Some(ref np) = now_playing {
+                    if let Some(Some(bmp)) = d2d.bitmaps.get(&np.art_key) {
+                        target.DrawBitmap(
+                            bmp,
+                            Some(&art_rect),
+                            1.0,
+                            windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                        drew_art = true;
+                    }
+                }
+                if !drew_art {
+                    let art_rr = D2D1_ROUNDED_RECT {
+                        rect: art_rect,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    target.FillRoundedRectangle(&art_rr, &b_sel);
+                    target.DrawRoundedRectangle(&art_rr, &b_shell_border, 1.0, None);
+                    // Centered 3-bar vector equalizer icon
+                    let cx = (art_rect.left + art_rect.right) / 2.0;
+                    let cy = (art_rect.top + art_rect.bottom) / 2.0;
+                    let bars = [(-8.0_f32, 10.0_f32), (0.0, 18.0), (8.0, 13.0)];
+                    let eq_brush: &ID2D1Brush = if now_playing.as_ref().map(|n| n.is_playing).unwrap_or(false) {
+                        &b_acc
+                    } else {
+                        &b_mut
+                    };
+                    for (dx, bh) in bars {
+                        let bar_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx + dx - 2.2,
+                                top: cy - bh / 2.0,
+                                right: cx + dx + 2.2,
+                                bottom: cy + bh / 2.0,
+                            },
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        };
+                        target.FillRoundedRectangle(&bar_rr, eq_brush);
+                    }
+                }
+
+                let text_left = PAD_X + 88.0;
+                let text_right = w_dip - PAD_X - 182.0;
+                let (m_title, m_sub, m_status, m_playing) = match &now_playing {
+                    Some(np) => {
+                        let sub = if !np.artist.is_empty() && !np.album.is_empty() {
+                            format!("{}  •  {}", np.artist, np.album)
+                        } else if !np.artist.is_empty() {
+                            np.artist.clone()
+                        } else if !np.album.is_empty() {
+                            np.album.clone()
+                        } else {
+                            np.app_name.clone()
+                        };
+                        let st = if np.is_playing {
+                            format!("Playing  •  {}", np.app_name)
+                        } else {
+                            format!("Paused  •  {}", np.app_name)
+                        };
+                        (np.title.clone(), sub, st, np.is_playing)
+                    }
+                    None => (
+                        "No Active Media".to_string(),
+                        "Play audio or video in Spotify, Chrome, or Edge".to_string(),
+                        "Idle".to_string(),
+                        false,
+                    ),
+                };
+
+                let tw = to_wide(&m_title);
+                target.DrawText(
+                    &tw[..tw.len() - 1],
+                    &d2d.fmt_title,
+                    &D2D_RECT_F {
+                        left: text_left,
+                        top: body_top + 13.0,
+                        right: text_right,
+                        bottom: body_top + 35.0,
+                    },
+                    &b_pri,
+                    Default::default(),
+                    Default::default(),
+                );
+                let sw = to_wide(&m_sub);
+                target.DrawText(
+                    &sw[..sw.len() - 1],
+                    &d2d.fmt_sub,
+                    &D2D_RECT_F {
+                        left: text_left,
+                        top: body_top + 36.0,
+                        right: text_right,
+                        bottom: body_top + 54.0,
+                    },
+                    &b_mut,
+                    Default::default(),
+                    Default::default(),
+                );
+                // Left-aligned status dot + text under subtitle
+                let dot_cx = text_left + 4.0;
+                let dot_cy = body_top + 65.0;
+                target.FillEllipse(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dot_cx, y: dot_cy },
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    },
+                    if m_playing { &b_green } else { &b_mut },
+                );
+                let st_w = to_wide(&m_status);
+                target.DrawText(
+                    &st_w[..st_w.len() - 1],
+                    &d2d.fmt_sub,
+                    &D2D_RECT_F {
+                        left: text_left + 13.0,
+                        top: body_top + 56.0,
+                        right: text_right,
+                        bottom: body_top + 74.0,
+                    },
+                    if m_playing { &b_green } else { &b_mut },
+                    Default::default(),
+                    Default::default(),
+                );
+
+                // Crisp vector transport buttons (Prev, Play/Pause, Next, Mute)
+                let fill_tri = |p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), brush: &ID2D1Brush| {
+                    if let Ok(geo) = d2d.d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = geo.Open() {
+                            sink.BeginFigure(D2D_POINT_2F { x: p0.0, y: p0.1 }, D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
+                            sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                            target.FillGeometry(&geo, brush, None);
+                        }
+                    }
+                };
+
+                for bi in 0..4 {
+                    let br = self.media_card_button_rect(bi);
+                    let is_hov = self.hovered_media_btn == Some(bi);
+                    let brr = D2D1_ROUNDED_RECT {
+                        rect: br,
+                        radiusX: 16.0,
+                        radiusY: 16.0,
+                    };
+                    let fill: &ID2D1Brush = if bi == 1 {
+                        if is_hov { &b_acc } else { &b_sel }
+                    } else if is_hov {
+                        &b_sel
+                    } else {
+                        &b_hov
+                    };
+                    target.FillRoundedRectangle(&brr, fill);
+                    target.DrawRoundedRectangle(&brr, &b_shell_border, 0.9, None);
+
+                    let fg_white = if bi == 1 && is_hov {
+                        target
+                            .CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let fg: &ID2D1Brush = fg_white.as_ref().map(|b| b as &ID2D1Brush).unwrap_or(&b_pri);
+                    let cx = (br.left + br.right) / 2.0;
+                    let cy = (br.top + br.bottom) / 2.0;
+
+                    match bi {
+                        0 => {
+                            // Previous: vertical bar + left-pointing triangle
+                            target.FillRectangle(
+                                &D2D_RECT_F { left: cx - 5.5, top: cy - 5.0, right: cx - 3.7, bottom: cy + 5.0 },
+                                fg,
+                            );
+                            fill_tri((cx + 5.0, cy - 5.0), (cx + 5.0, cy + 5.0), (cx - 2.5, cy), fg);
+                        }
+                        1 => {
+                            if m_playing {
+                                // Pause: two vertical bars
+                                target.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F { left: cx - 4.5, top: cy - 5.5, right: cx - 1.5, bottom: cy + 5.5 },
+                                        radiusX: 1.0,
+                                        radiusY: 1.0,
+                                    },
+                                    fg,
+                                );
+                                target.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F { left: cx + 1.5, top: cy - 5.5, right: cx + 4.5, bottom: cy + 5.5 },
+                                        radiusX: 1.0,
+                                        radiusY: 1.0,
+                                    },
+                                    fg,
+                                );
+                            } else {
+                                // Play: centered right-pointing triangle
+                                fill_tri((cx - 3.5, cy - 6.0), (cx - 3.5, cy + 6.0), (cx + 6.0, cy), fg);
+                            }
+                        }
+                        2 => {
+                            // Next: right-pointing triangle + vertical bar
+                            fill_tri((cx - 5.0, cy - 5.0), (cx - 5.0, cy + 5.0), (cx + 2.5, cy), fg);
+                            target.FillRectangle(
+                                &D2D_RECT_F { left: cx + 3.7, top: cy - 5.0, right: cx + 5.5, bottom: cy + 5.0 },
+                                fg,
+                            );
+                        }
+                        _ => {
+                            // Speaker + X (Mute)
+                            target.FillRectangle(
+                                &D2D_RECT_F { left: cx - 6.0, top: cy - 2.5, right: cx - 3.0, bottom: cy + 2.5 },
+                                fg,
+                            );
+                            fill_tri((cx - 3.0, cy - 2.5), (cx - 3.0, cy + 2.5), (cx + 1.5, cy - 5.5), fg);
+                            fill_tri((cx - 3.0, cy + 2.5), (cx + 1.5, cy - 5.5), (cx + 1.5, cy + 5.5), fg);
+                            target.DrawLine(
+                                D2D_POINT_2F { x: cx + 3.5, y: cy - 2.8 },
+                                D2D_POINT_2F { x: cx + 7.5, y: cy + 2.8 },
+                                fg,
+                                1.5,
+                                None,
+                            );
+                            target.DrawLine(
+                                D2D_POINT_2F { x: cx + 7.5, y: cy - 2.8 },
+                                D2D_POINT_2F { x: cx + 3.5, y: cy + 2.8 },
+                                fg,
+                                1.5,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let results_top = self.search_results_top_dip();
             match &self.view_mode {
                 ViewMode::Search if visible_n > 0 => {
                     if let Some(hov) = self.hovered_idx {
                         if hov < visible_n && hov != self.selected_idx {
-                            let ry = body_top + (hov as f32) * (ROW_H + ROW_GAP);
+                            let ry = results_top + (hov as f32) * (ROW_H + ROW_GAP);
                             let r_rr = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: PAD_X,
@@ -1644,7 +1981,7 @@ impl LauncherState {
                         }
                     }
 
-                    let sel_y = body_top + self.anim_sel_y;
+                    let sel_y = results_top + self.anim_sel_y;
                     let sel_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: PAD_X,
@@ -1670,7 +2007,7 @@ impl LauncherState {
 
                     for i in 0..visible_n {
                         let res = &self.results[i];
-                        let ry = body_top + (i as f32) * (ROW_H + ROW_GAP);
+                        let ry = results_top + (i as f32) * (ROW_H + ROW_GAP);
                         let icon_rect = D2D_RECT_F {
                             left: PAD_X + 16.0,
                             top: ry + 12.0,
@@ -2452,11 +2789,23 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let x_dip = ((lparam.0 & 0xFFFF) as i16 as f32) / state.dpi_scale;
             let y_dip = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / state.dpi_scale;
             let body_top = PAD_Y + SEARCH_H + 10.0;
+            let results_top = state.search_results_top_dip();
+            let mut new_media_btn = None;
+            if state.show_media_card() {
+                for bi in 0..4 {
+                    let r = state.media_card_button_rect(bi);
+                    if x_dip >= r.left && x_dip <= r.right && y_dip >= r.top && y_dip <= r.bottom {
+                        new_media_btn = Some(bi);
+                        break;
+                    }
+                }
+            }
             let new_hov = match &state.view_mode {
-                ViewMode::Search if y_dip >= body_top => {
-                    let idx = ((y_dip - body_top) / (ROW_H + ROW_GAP)) as usize;
+                ViewMode::Search if y_dip >= results_top => {
+                    let idx = ((y_dip - results_top) / (ROW_H + ROW_GAP)) as usize;
                     if idx < state.results.len().min(state.max_results()) {
                         Some(idx)
                     } else {
@@ -2478,9 +2827,10 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 _ => None,
             };
-            if new_hov != state.hovered_idx {
+            if new_hov != state.hovered_idx || new_media_btn != state.hovered_media_btn {
                 state.hovered_idx = new_hov;
-                let _ = InvalidateRect(hwnd, None, false);
+                state.hovered_media_btn = new_media_btn;
+                state.request_redraw();
             }
             LRESULT(0)
         }
@@ -2488,10 +2838,31 @@ unsafe extern "system" fn main_wnd_proc(
             let x_dip = ((lparam.0 & 0xFFFF) as i16 as f32) / state.dpi_scale;
             let y_dip = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / state.dpi_scale;
             let body_top = PAD_Y + SEARCH_H + 10.0;
+            let results_top = state.search_results_top_dip();
+
+            if state.show_media_card() {
+                let cmds = [
+                    crate::plugin::MediaCommand::Previous,
+                    crate::plugin::MediaCommand::PlayPause,
+                    crate::plugin::MediaCommand::Next,
+                    crate::plugin::MediaCommand::Mute,
+                ];
+                for (bi, cmd) in cmds.iter().enumerate() {
+                    let r = state.media_card_button_rect(bi);
+                    if x_dip >= r.left && x_dip <= r.right && y_dip >= r.top && y_dip <= r.bottom {
+                        let _ = crate::win_utils::send_media_key(cmd);
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        state.now_playing = crate::plugins::media_control::get_now_playing(true);
+                        state.request_redraw();
+                        let _ = SetFocus(state.edit_hwnd);
+                        return LRESULT(0);
+                    }
+                }
+            }
 
             match &state.view_mode {
-                ViewMode::Search if y_dip >= body_top => {
-                    let idx = ((y_dip - body_top) / (ROW_H + ROW_GAP)) as usize;
+                ViewMode::Search if y_dip >= results_top => {
+                    let idx = ((y_dip - results_top) / (ROW_H + ROW_GAP)) as usize;
                     if let Some(res) = state.results.get(idx).cloned() {
                         state.execute_action_and_handle(res.action);
                     }
@@ -2755,6 +3126,8 @@ pub fn run_native_ui(
             selected_idx: 0,
             scroll_offset: 0,
             hovered_idx: None,
+            hovered_media_btn: None,
+            now_playing: None,
             view_mode: ViewMode::Search,
             inline_edit: None,
             context_idx: 0,
