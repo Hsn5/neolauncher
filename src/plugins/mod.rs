@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod audio_device;
 pub mod binance;
 pub mod bookmarks;
@@ -10,6 +11,7 @@ pub mod libre_translate;
 pub mod map_paste;
 pub mod media_control;
 pub mod no_sleep;
+pub mod pin_window;
 pub mod plugin_indicator;
 pub mod plugins_manager;
 pub mod process_killer;
@@ -53,6 +55,8 @@ pub fn build_all_plugins() -> Vec<Arc<dyn Plugin>> {
         Arc::new(map_paste::MapPastePlugin),
         Arc::new(media_control::MediaControlPlugin),
         Arc::new(no_sleep::NoSleepPlugin),
+        Arc::new(pin_window::PinWindowPlugin),
+        Arc::new(antigravity::AntigravityPlugin),
         Arc::new(screen_brightness::ScreenBrightnessPlugin),
         Arc::new(steam_search::SteamSearchPlugin),
         Arc::new(uninstaller::UninstallerPlugin),
